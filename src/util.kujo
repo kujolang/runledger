@@ -8,32 +8,9 @@
 # characters into a single hyphen. Unlike the builtin `slugify`, this preserves
 # hyphens and digits so model names like "claude-opus-4-8" stay readable.
 export func slug(text) {
-    lowered := to_lower(text)
-    chars := "abcdefghijklmnopqrstuvwxyz0123456789"
-    mut out := ""
-    mut prev_dash := true
-    mut i := 0
-    n := len(lowered)
-    while i < n {
-        ch := substring(lowered, i, i + 1)
-        if contains(chars, ch) == 1 {
-            out = out + ch
-            prev_dash = false
-        } else {
-            if prev_dash == false {
-                out = out + "-"
-                prev_dash = true
-            }
-        }
-        i = i + 1
-    }
-    # strip any trailing hyphen(s) left by trailing non-slug characters
-    while len(out) > 0 && substring(out, len(out) - 1, len(out)) == "-" {
-        out = substring(out, 0, len(out) - 1)
-    }
-    if out == "" {
-        return "x"
-    }
+    dashed := regex_replace(to_lower(text), "[^a-z0-9]+", "-")
+    out := regex_replace(dashed, "^-|-$", "")
+    if out == "" { return "x" }
     return out
 }
 

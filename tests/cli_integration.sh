@@ -18,17 +18,17 @@ expect_exit() {
   local expected="$1"
   shift
   set +e
-  "$@" >/tmp/runledger-cli-last.out 2>&1
+  "$@" >"$TMPROOT/last.out" 2>&1
   local actual=$?
   set -e
   if [[ "$actual" -ne "$expected" ]]; then
-    cat /tmp/runledger-cli-last.out >&2 || true
+    cat "$TMPROOT/last.out" >&2 || true
     fail "expected exit $expected, got $actual for: $*"
   fi
 }
 
 TMPROOT="$(mktemp -d "${TMPDIR:-/tmp}/runledger-cli-test.XXXXXX")"
-trap 'rm -rf "$TMPROOT" /tmp/runledger-cli-last.out' EXIT
+trap 'rm -rf "$TMPROOT"' EXIT
 
 LEDGER="$TMPROOT/ledger"
 REPO="$TMPROOT/repo"
@@ -114,6 +114,16 @@ else
   [[ "$(stat -c '%a' "$LEDGER/runs/$RID.json")" == 600 ]] || fail "receipt is not private"
 fi
 
+receipt="$LEDGER/runs/$RID.json"
+before_receipt="$(shasum -a 256 "$receipt")"
+expect_exit 1 env KUJO="$KUJO_BIN" "$RUNLEDGER" report --output "$receipt" --ledger "$LEDGER"
+ln -s "$LEDGER/runs" "$TMPROOT/report-alias"
+expect_exit 1 env KUJO="$KUJO_BIN" "$RUNLEDGER" report --output "$TMPROOT/report-alias/$RID.json" --ledger "$LEDGER"
+[[ "$(shasum -a 256 "$receipt")" == "$before_receipt" ]] || fail "report altered a stored receipt"
+
+expect_exit 1 env KUJO="$KUJO_BIN" "$RUNLEDGER" report --output "$TMPROOT/new-ledger/runs/report.json" --ledger "$TMPROOT/new-ledger"
+[[ ! -e "$TMPROOT/new-ledger" ]] || fail "report created a receipt directory"
+
 expect_exit 2 env KUJO="$KUJO_BIN" "$RUNLEDGER" finish "$RID" --verdict "missing status" --ledger "$LEDGER"
 expect_exit 2 env KUJO="$KUJO_BIN" "$RUNLEDGER" finish "$RID" --status pass --ledger "$LEDGER"
 expect_exit 2 env KUJO="$KUJO_BIN" "$RUNLEDGER" finish "$RID" --status in_progress --verdict "bad terminal" --ledger "$LEDGER"
@@ -147,9 +157,9 @@ expect_exit 2 env KUJO="$KUJO_BIN" "$RUNLEDGER" report --task --ledger "$LEDGER"
 expect_exit 1 env KUJO="$KUJO_BIN" "$RUNLEDGER" show "../escape" --ledger "$LEDGER"
 printf 'not a directory\n' > "$TMPROOT/ledger-as-file"
 expect_exit 1 env KUJO="$KUJO_BIN" "$RUNLEDGER" start --provider local --model m --task t --repo "$PLAIN" --ledger "$TMPROOT/ledger-as-file"
-grep -q '^error: cannot create ledger runs directory:' /tmp/runledger-cli-last.out || fail "invalid ledger path did not fail cleanly"
+grep -q '^error: cannot create ledger runs directory:' "$TMPROOT/last.out" || fail "invalid ledger path did not fail cleanly"
 expect_exit 1 env KUJO="$KUJO_BIN" "$RUNLEDGER" verify --ledger "$TMPROOT/ledger-as-file"
-grep -q '^error: ledger path is not a directory:' /tmp/runledger-cli-last.out || fail "verify hid bad ledger root"
+grep -q '^error: ledger path is not a directory:' "$TMPROOT/last.out" || fail "verify hid bad ledger root"
 
 NESTED_LEDGER="$TMPROOT/nested/ledger/path"
 NESTED_START="$(KUJO="$KUJO_BIN" "$RUNLEDGER" start --provider local --model local-agent --task "Nested Ledger" --repo "$PLAIN" --ledger "$NESTED_LEDGER")"
@@ -193,7 +203,7 @@ fi
 LOCK_PATH="$LEDGER/locks/$RID.lock"
 printf '%s\n' '{"token":"other-writer","run_id":"held","created_at":"2026-08-30T00:00:00Z"}' > "$LOCK_PATH"
 expect_exit 1 env RUNLEDGER_LOCK_TIMEOUT_MS=25 KUJO="$KUJO_BIN" "$RUNLEDGER" note "$RID" "must-not-write" --ledger "$LEDGER"
-grep -q '^error: run is busy:' /tmp/runledger-cli-last.out || fail "lock conflict was not actionable"
+grep -q '^error: run is busy:' "$TMPROOT/last.out" || fail "lock conflict was not actionable"
 [[ -f "$LOCK_PATH" ]] || fail "non-owner removed an active record lock"
 rm -f "$LOCK_PATH"
 
@@ -239,18 +249,18 @@ KUJO="$KUJO_BIN" "$RUNLEDGER" report --task "CLI Test" --output "$REPORT_NESTED"
 [[ -s "$REPORT_NESTED" ]] || fail "nested report file missing or empty"
 mkdir -p "$TMPROOT/report-target-is-directory"
 expect_exit 1 env KUJO="$KUJO_BIN" "$RUNLEDGER" report --output "$TMPROOT/report-target-is-directory" --ledger "$LEDGER"
-grep -q '^error: cannot write file:' /tmp/runledger-cli-last.out || fail "report write failure was not actionable"
+grep -q '^error: cannot write file:' "$TMPROOT/last.out" || fail "report write failure was not actionable"
 
 # A tiny POSIX file-size quota simulates exhausted writable capacity without
 # mounting a disk or altering the host. Ignore SIGXFSZ so write returns an
 # error that the CLI must turn into exit 1; atomic output must not be published.
 KUJO="$KUJO_BIN" "$RUNLEDGER" note "$RID" "$(printf '%04000d' 0)" --ledger "$LEDGER" >/dev/null
 set +e
-bash -c 'trap "" XFSZ; ulimit -f 1; KUJO="$1" "$2" report --output "$3/quota-report.md" --ledger "$4"' _ "$KUJO_BIN" "$RUNLEDGER" "$TMPROOT" "$LEDGER" >/tmp/runledger-cli-last.out 2>&1
+bash -c 'trap "" XFSZ; ulimit -f 1; KUJO="$1" "$2" report --output "$3/quota-report.md" --ledger "$4"' _ "$KUJO_BIN" "$RUNLEDGER" "$TMPROOT" "$LEDGER" >"$TMPROOT/last.out" 2>&1
 quota_exit=$?
 set -e
 [[ "$quota_exit" -eq 1 ]] || fail "file-size quota did not return operational exit 1 (got $quota_exit)"
-grep -q '^error: cannot write file:' /tmp/runledger-cli-last.out || fail "file-size quota error was not actionable"
+grep -q '^error: cannot write file:' "$TMPROOT/last.out" || fail "file-size quota error was not actionable"
 [[ ! -e "$TMPROOT/quota-report.md" ]] || fail "partial quota-constrained report was published"
 
 # POSIX read/write permission failures are operational errors; a privileged
@@ -260,14 +270,14 @@ mkdir -p "$PROTECTED_DIR"
 chmod 500 "$PROTECTED_DIR"
 if ! (printf 'probe\n' > "$PROTECTED_DIR/probe") 2>/dev/null; then
   expect_exit 1 env KUJO="$KUJO_BIN" "$RUNLEDGER" report --output "$PROTECTED_DIR/report.md" --ledger "$LEDGER"
-  grep -q '^error: cannot write file:' /tmp/runledger-cli-last.out || fail "permission-denied report failure was not actionable"
+  grep -q '^error: cannot write file:' "$TMPROOT/last.out" || fail "permission-denied report failure was not actionable"
 fi
 chmod 700 "$PROTECTED_DIR"
 
 chmod 000 "$LEDGER/runs"
 if ! (ls "$LEDGER/runs" >/dev/null 2>&1); then
   expect_exit 1 env KUJO="$KUJO_BIN" "$RUNLEDGER" verify --ledger "$LEDGER"
-  grep -q '^error: cannot list runs directory:' /tmp/runledger-cli-last.out || fail "unreadable ledger directory was hidden"
+  grep -q '^error: cannot list runs directory:' "$TMPROOT/last.out" || fail "unreadable ledger directory was hidden"
 fi
 chmod 700 "$LEDGER/runs"
 
@@ -347,7 +357,7 @@ cat > "$LEDGER/runs/not-an-object.json" <<'JSON'
 []
 JSON
 expect_exit 1 env KUJO="$KUJO_BIN" "$RUNLEDGER" verify --ledger "$LEDGER"
-grep -q 'invalid run file shape:' /tmp/runledger-cli-last.out || fail "verify hid invalid receipt"
+grep -q 'invalid run file shape:' "$TMPROOT/last.out" || fail "verify hid invalid receipt"
 expect_exit 1 env KUJO="$KUJO_BIN" "$RUNLEDGER" list --strict --json --ledger "$LEDGER"
 expect_exit 1 env KUJO="$KUJO_BIN" "$RUNLEDGER" compare --strict --ledger "$LEDGER"
 expect_exit 1 env KUJO="$KUJO_BIN" "$RUNLEDGER" report --strict --ledger "$LEDGER"

@@ -8,6 +8,9 @@
 from src.util import slug, pad_int, truthy
 from src.record import empty_usage, empty_cost, empty_correlation
 
+RECEIPT_MAX_BYTES := 1048576
+LOCK_MAX_BYTES := 4096
+
 # Path to the directory holding individual run files.
 export func runs_dir(ledger_dir) {
     return join_path(ledger_dir, "runs")
@@ -29,7 +32,7 @@ export func run_path(ledger_dir, id) {
 # <ledger>/runs. Keep identifiers printable and portable as well as path-safe:
 # a malformed id must not inject new lines into CLI diagnostics or lock names.
 export func is_safe_run_id(id) {
-    if type(id) != "string" || id == "" {
+    if type(id) != "string" || id == "" || len(id) > 250 {
         return false
     }
     if id == "." || id == ".." {
@@ -44,6 +47,27 @@ export func is_safe_run_id(id) {
         i = i + 1
     }
     return true
+}
+
+func is_link(path) {
+    try { return path_is_symlink(path) } except err { return false }
+}
+
+func child_directory_safe(path) {
+    return is_link(path) == false && (path_exists(path) == false || path_is_dir(path))
+}
+
+func ensure_child_directory(path) {
+    if child_directory_safe(path) == false { return false }
+    ensure_dir_tree(path)
+    return path_is_dir(path) && is_link(path) == false
+}
+
+func receipt_within_limit(content) {
+    characters := len(content)
+    if characters <= RECEIPT_MAX_BYTES / 4 { return true }
+    if characters > RECEIPT_MAX_BYTES { return false }
+    return len(decode_base64(encode_base64(content))) <= RECEIPT_MAX_BYTES
 }
 
 # Create a directory tree one segment at a time.
@@ -103,13 +127,62 @@ export func write_atomic_text(path, content) {
     }
 }
 
+func projected_directory(path) {
+    existing := path
+    segments := []
+    while path_is_dir(existing) == false {
+        part := basename(existing)
+        if part == "" || part == "." || part == ".." { return "" }
+        segments = push(segments, part)
+        existing = parent_dir(existing)
+    }
+    absolute := path_absolute(existing)
+    i := len(segments) - 1
+    while i >= 0 {
+        absolute = join_path(absolute, segments[i])
+        i = i - 1
+    }
+    return absolute
+}
+
+func report_parent_protected(root, parent) {
+    for member in ["runs", "locks"] {
+        protected := join_path(root, member)
+        if path_is_dir(protected) { protected = path_absolute(protected) }
+        if parent == protected || starts_with(parent, protected + "/") { return true }
+    }
+    return false
+}
+
+# Keep report destinations separate from live receipts and locks.
+export func write_report(ledger_dir, path, content) {
+    if is_link(path) || (path_exists(path) && path_is_file(path) == false) {
+        return {"error": "report output must be a regular file: " + path}
+    }
+    try {
+        parent := parent_dir(path)
+        projected_parent := projected_directory(parent)
+        ledger_root := projected_directory(ledger_dir)
+        if projected_parent == "" || ledger_root == "" { return {"error": "cannot resolve report output: " + path} }
+        protected_error := "report output must be outside the ledger runs and locks directories: " + path
+        if report_parent_protected(ledger_root, projected_parent) { return {"error": protected_error} }
+        ensure_dir_tree(parent)
+        absolute_parent := path_absolute(parent)
+        if report_parent_protected(ledger_root, absolute_parent) { return {"error": protected_error} }
+        write_file_atomic_beneath(absolute_parent, basename(path), content, true)
+        return {"ok": path}
+    } except err {
+        return {"error": "cannot write file: " + path + ": " + to_string(err)}
+    }
+}
+
 # Create the ledger directory tree if it does not already exist. Safe to call
 # repeatedly. Returns the runs directory path.
 export func ensure_ledger(ledger_dir) {
     ensure_dir_tree(ledger_dir)
     rd := runs_dir(ledger_dir)
-    ensure_dir_tree(rd)
-    return rd
+    if ensure_child_directory(rd) { return rd }
+    return null
 }
 
 func record_lock_path(ledger_dir, id) {
@@ -139,25 +212,31 @@ export func acquire_record_lock(ledger_dir, id) {
     if is_safe_run_id(id) == false {
         return {"error": "invalid run id (use letters, digits, hyphen, underscore, or period)"}
     }
+    directory := locks_dir(ledger_dir)
     try {
-        ensure_dir_tree(locks_dir(ledger_dir))
+        if ensure_child_directory(directory) == false { return {"error": "ledger locks path must be a regular directory: " + directory} }
     } except directory_error {
-        return {"error": "cannot create ledger locks directory: " + locks_dir(ledger_dir)}
+        return {"error": "cannot create ledger locks directory: " + directory}
     }
     path := record_lock_path(ledger_dir, id)
-    token := id + "-" + to_string(current_timestamp()) + "-" + to_string(random_int(100000, 999999))
+    relative := "locks/" + id + ".lock"
+    token := uuid_v4()
+    payload := to_json({"token": token, "run_id": id, "created_at": now_utc()})
     started_at := current_timestamp()
     timeout_ms := record_lock_timeout_ms()
     while current_timestamp() - started_at <= timeout_ms {
-        payload := to_json({
-            "token": token,
-            "run_id": id,
-            "created_at": now_utc()
-        })
+        if is_link(path) || (path_exists(path) && path_is_file(path) == false) {
+            return {"error": "record lock path is not a regular file: " + path}
+        }
         try {
-            write_file_atomic(path, payload, false)
-            return {"ok": true, "path": path, "token": token}
+            write_file_atomic_beneath(ledger_dir, relative, payload, false)
+            return {"ok": true, "path": path, "token": token, "root": ledger_dir, "relative": relative}
         } except lock_error {
+            # An occupied lock means contention. Other write failures
+            # should not masquerade as an active writer.
+            if path_exists(path) == false && contains(to_string(lock_error), "already exists") == 0 {
+                return {"error": "cannot create record lock: " + path}
+            }
             sleep(10)
         }
     }
@@ -171,19 +250,19 @@ export func acquire_record_lock(ledger_dir, id) {
 export func release_record_lock(lock) {
     path := lock["path"]
     token := lock["token"]
-    if file_exists(path) == false {
-        return {"ok": true}
-    }
-    mut raw := ""
-    mut payload := null
-    try {
-        raw = read_file(path)
-    } except read_error {
+    if is_link(path) || (path_exists(path) && path_is_file(path) == false) {
         return {"error": "cannot verify record lock ownership: " + path}
     }
+    if path_exists(path) == false { return {"ok": true} }
+    mut payload := null
     try {
-        payload = parse_json(raw)
-    } except parse_error {
+        if has_key(lock, "root") == 1 && has_key(lock, "relative") == 1 {
+            if child_directory_safe(locks_dir(lock["root"])) == false { return {"error": "cannot verify record lock ownership: " + path} }
+            payload = parse_json(read_file_beneath(lock["root"], lock["relative"], LOCK_MAX_BYTES))
+        } else {
+            payload = parse_json(read_file_beneath(parent_dir(path), basename(path), LOCK_MAX_BYTES))
+        }
+    } except read_error {
         return {"error": "cannot verify record lock ownership: " + path}
     }
     if type(payload) != "dict" || has_key(payload, "token") == 0 || payload["token"] != token {
@@ -238,7 +317,11 @@ export func update_record(ledger_dir, id, updater) {
         return release_or_result(lock, {"error": "record updater returned no record for run: " + id})
     }
 
-    save_res := save_update(ledger_dir, result["record"])
+    updated := result["record"]
+    if has_key(updated, "id") == 0 || updated["id"] != id {
+        return release_or_result(lock, {"error": "record updater changed the run id: " + id})
+    }
+    save_res := save_update(ledger_dir, updated)
     if has_key(save_res, "error") == 1 {
         return release_or_result(lock, save_res)
     }
@@ -258,7 +341,14 @@ export func exists(ledger_dir, id) {
     if is_safe_run_id(id) == false {
         return false
     }
-    return file_exists(run_path(ledger_dir, id))
+    path := run_path(ledger_dir, id)
+    return path_exists(path) || is_link(path)
+}
+
+func id_slug(value) {
+    normalized := slug(value)
+    if len(normalized) <= 100 { return normalized }
+    return substring(normalized, 0, 87) + "-" + substring(sha256(normalized), 0, 12)
 }
 
 # Mint a stable, human-readable id of the form
@@ -266,7 +356,7 @@ export func exists(ledger_dir, id) {
 # where NNN is the next free 3-digit sequence for that exact prefix. This keeps
 # ids sortable, readable, and collision-free within a ledger.
 export func generate_id(ledger_dir, model, task_name) {
-    prefix := format_date(now_unix(), "YYYY-MM-DD") + "-" + slug(model) + "-" + slug(task_name)
+    prefix := format_date(now_unix(), "YYYY-MM-DD") + "-" + id_slug(model) + "-" + id_slug(task_name)
     mut seq := 1
     while seq < 1000 {
         candidate := prefix + "-" + pad_int(seq, 3)
@@ -276,56 +366,50 @@ export func generate_id(ledger_dir, model, task_name) {
         seq = seq + 1
     }
     # Extremely unlikely fallback: append a timestamp to stay unique.
-    return prefix + "-" + to_string(now())
+    return prefix + "-" + uuid_v4()
 }
 
-# Persist a brand-new record. Refuses to clobber an existing file so runs are
-# never silently overwritten.
-export func save_new(ledger_dir, record) {
-    if is_safe_run_id(record["id"]) == false {
+func persist_record(ledger_dir, record, overwrite) {
+    if type(record) != "dict" || has_key(record, "id") == 0 || is_safe_run_id(record["id"]) == false {
         return {"error": "invalid run id (use letters, digits, hyphen, underscore, or period)"}
     }
+    id := record["id"]
+    path := run_path(ledger_dir, id)
     try {
-        ensure_ledger(ledger_dir)
-    } except directory_error {
-        return {"error": "cannot create ledger runs directory: " + runs_dir(ledger_dir)}
-    }
-    path := run_path(ledger_dir, record["id"])
-    if file_exists(path) {
-        return {"error": "run already exists: " + record["id"], "conflict": true}
-    }
-    # The no-overwrite runtime operation closes the check/write race: if
-    # another process creates this run after the check above, this write fails
-    # instead of replacing that receipt.
-    try {
-        write_file_atomic(path, to_json_pretty(record), false)
-    } except error {
-        if file_exists(path) {
-            return {"error": "run already exists: " + record["id"], "conflict": true}
+        if type(ensure_ledger(ledger_dir)) == "null" {
+            return {"error": "ledger runs path must be a regular directory: " + runs_dir(ledger_dir)}
         }
-        return {"error": "cannot write run file: " + path + ": " + "${error}"}
+    } except directory_error {
+        return {"error": "cannot create ledger runs directory: " + runs_dir(ledger_dir)}
+    }
+    if is_link(path) || (path_exists(path) && path_is_file(path) == false) {
+        return {"error": "run path is not a regular file: " + path}
+    }
+    if overwrite == false && path_exists(path) {
+        return {"error": "run already exists: " + id, "conflict": true}
+    }
+    try {
+        serialized := to_json_pretty(record)
+        if receipt_within_limit(serialized) == false { return {"error": "run file exceeds the 1 MiB JSON limit: " + path} }
+        write_file_atomic_beneath(ledger_dir, "runs/" + id + ".json", serialized, overwrite)
+    } except err {
+        if overwrite == false && path_is_file(path) && is_link(path) == false {
+            return {"error": "run already exists: " + id, "conflict": true}
+        }
+        return {"error": "cannot write run file: " + path + ": " + to_string(err)}
     }
     return {"ok": path}
 }
 
-# Low-level persistence for an already-owned record (replaces in place).
-# Read-modify-write callers must use update_record so the load and save share
-# one ownership boundary.
+# New records use atomic no-overwrite publication.
+export func save_new(ledger_dir, record) {
+    return persist_record(ledger_dir, record, false)
+}
+
+# Low-level persistence for an already-owned record. CLI mutations use
+# update_record so the load and replacement share the same lock.
 export func save_update(ledger_dir, record) {
-    if is_safe_run_id(record["id"]) == false {
-        return {"error": "invalid run id (use letters, digits, hyphen, underscore, or period)"}
-    }
-    try {
-        ensure_ledger(ledger_dir)
-    } except directory_error {
-        return {"error": "cannot create ledger runs directory: " + runs_dir(ledger_dir)}
-    }
-    path := run_path(ledger_dir, record["id"])
-    res := write_atomic_text(path, to_json_pretty(record))
-    if has_key(res, "error") == 1 {
-        return res
-    }
-    return {"ok": path}
+    return persist_record(ledger_dir, record, true)
 }
 
 # Load one record by id. Returns null if it does not exist, or an
@@ -334,18 +418,23 @@ export func load(ledger_dir, id) {
     if is_safe_run_id(id) == false {
         return {"error": "invalid run id (use letters, digits, hyphen, underscore, or period)"}
     }
+    if child_directory_safe(runs_dir(ledger_dir)) == false {
+        return {"error": "ledger runs path must be a regular directory: " + runs_dir(ledger_dir)}
+    }
+    return load_from_runs(ledger_dir, id)
+}
+
+func load_from_runs(ledger_dir, id) {
     path := run_path(ledger_dir, id)
-    if file_exists(path) == false {
-        return null
+    if is_link(path) || (path_exists(path) && path_is_file(path) == false) {
+        return {"error": "run path is not a regular file: " + path}
     }
-    if path_is_dir(path) {
-        return {"error": "run path is a directory: " + path}
-    }
+    if path_exists(path) == false { return null }
     mut raw := ""
     try {
-        raw = read_file(path)
+        raw = read_file_beneath(ledger_dir, "runs/" + id + ".json", RECEIPT_MAX_BYTES)
     } except read_error {
-        return {"error": "cannot read run file: " + path}
+        return {"error": "cannot read bounded run file: " + path}
     }
     mut parsed := null
     try {
@@ -389,31 +478,24 @@ export func inspect_records_window(ledger_dir, offset, limit) {
     if file_exists(ledger_dir) && path_is_dir(ledger_dir) == false {
         return {"records": out, "errors": [{"file": ledger_dir, "error": "ledger path is not a directory: " + ledger_dir}]}
     }
-    if path_is_dir(rd) == false {
-        return {"records": out, "errors": errors}
+    if child_directory_safe(rd) == false {
+        return {"records": out, "errors": [{"file": rd, "error": "ledger runs path must be a regular directory: " + rd}]}
     }
-    mut entries := []
+    if path_is_dir(rd) == false { return {"records": out, "errors": errors} }
+    mut names := []
     try {
-        entries = list_dir(rd)
+        if offset >= 0 && limit > 0 && offset + limit <= 10000 {
+            names = list_dir_page(rd, "", offset + limit, ".json")["entries"]
+        } else {
+            names = all_receipt_names(rd)
+        }
     } except list_error {
         return {"records": out, "errors": [{"file": rd, "error": "cannot list runs directory: " + rd}]}
     }
-    mut names := range(0, len(entries))
-    mut name_count := 0
-    mut e := 0
-    while e < len(entries) {
-        name := entries[e]
-        if ends_with(name, ".json") {
-            names[name_count] := name
-            name_count = name_count + 1
-        }
-        e = e + 1
-    }
-    names = sort(slice(names, 0, name_count))
-    mut begin := offset
+    mut begin := max(offset, 0)
     if begin > len(names) { begin = len(names) }
     mut end := len(names)
-    if limit >= 0 && begin + limit < end { end = begin + limit }
+    if limit >= 0 && limit < end - begin { end = begin + limit }
     out = range(0, end - begin)
     errors = range(0, end - begin)
     mut valid_count := 0
@@ -422,7 +504,8 @@ export func inspect_records_window(ledger_dir, offset, limit) {
     while k < end {
         name := names[k]
         id := substring(name, 0, len(name) - 5)
-        rec := load(ledger_dir, id)
+        rec := {"error": "invalid run id (use letters, digits, hyphen, underscore, or period)"}
+        if is_safe_run_id(id) { rec = load_from_runs(ledger_dir, id) }
         if type(rec) == "dict" && truthy(has_key(rec, "id")) {
             out[valid_count] := rec
             valid_count = valid_count + 1
@@ -437,6 +520,19 @@ export func inspect_records_window(ledger_dir, offset, limit) {
         k = k + 1
     }
     return {"records": slice(out, 0, valid_count), "errors": slice(errors, 0, error_count)}
+}
+
+func all_receipt_names(rd) {
+    entries := list_dir(rd)
+    names := range(0, len(entries))
+    mut count := 0
+    for name in entries {
+        if ends_with(name, ".json") {
+            names[count] := name
+            count = count + 1
+        }
+    }
+    return sort(slice(names, 0, count))
 }
 
 func normalize_record(record) {

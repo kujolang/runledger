@@ -10,7 +10,7 @@
 #   2  usage error (bad/missing arguments)
 
 from src.record import new_record, is_valid_status, valid_statuses, empty_usage, empty_cost, empty_correlation
-from src.storage import generate_id, save_new, load, inspect_records, inspect_records_window, run_path, write_atomic_text, update_record
+from src.storage import generate_id, save_new, load, inspect_records, inspect_records_window, run_path, write_report, update_record
 from src.gitmeta import start_metadata, end_metadata
 from src.render import render_list, render_show, render_compare, render_report
 from src.args import parse_args
@@ -879,7 +879,7 @@ func cmd_report(tokens) {
         return usage_error(usage("report"))
     }
     if type(output) != "null" && output != "" {
-        write_res := write_atomic_text(output, md)
+        write_res := write_report(ledger, output, md)
         if has_key(write_res, "error") == 1 {
             print_error(write_res["error"])
             return 1
