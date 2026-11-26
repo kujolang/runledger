@@ -222,6 +222,7 @@ export func acquire_record_lock(ledger_dir, id) {
     relative := "locks/" + id + ".lock"
     token := uuid_v4()
     payload := to_json({"token": token, "run_id": id, "created_at": now_utc()})
+    lock := {"ok": true, "path": path, "token": token, "root": ledger_dir, "relative": relative}
     started_at := current_timestamp()
     timeout_ms := record_lock_timeout_ms()
     while current_timestamp() - started_at <= timeout_ms {
@@ -230,11 +231,15 @@ export func acquire_record_lock(ledger_dir, id) {
         }
         try {
             write_file_atomic_beneath(ledger_dir, relative, payload, false)
-            return {"ok": true, "path": path, "token": token, "root": ledger_dir, "relative": relative}
+            return lock
         } except lock_error {
-            # An occupied lock means contention. Other write failures
-            # should not masquerade as an active writer.
-            if path_exists(path) == false && contains(to_string(lock_error), "already exists") == 0 {
+            reason := to_lower(to_string(lock_error))
+            if contains(reason, "cleanup_failed_after_publish") {
+                return release_or_result(lock, {"error": "record lock was published but temporary cleanup failed: " + path})
+            }
+            # Writers can finish between the publication error and stat.
+            # Retry a no-overwrite collision even if the lock disappeared.
+            if path_exists(path) == false && contains(reason, "file exists") == 0 {
                 return {"error": "cannot create record lock: " + path}
             }
             sleep(10)
@@ -393,10 +398,14 @@ func persist_record(ledger_dir, record, overwrite) {
         if receipt_within_limit(serialized) == false { return {"error": "run file exceeds the 1 MiB JSON limit: " + path} }
         write_file_atomic_beneath(ledger_dir, "runs/" + id + ".json", serialized, overwrite)
     } except err {
+        reason := to_string(err)
+        if contains(reason, "cleanup_failed_after_publish") {
+            return {"committed": true, "error": "run file was published but temporary cleanup failed: " + path + "; inspect the receipt before retrying"}
+        }
         if overwrite == false && path_is_file(path) && is_link(path) == false {
             return {"error": "run already exists: " + id, "conflict": true}
         }
-        return {"error": "cannot write run file: " + path + ": " + to_string(err)}
+        return {"error": "cannot write run file: " + path + ": " + reason}
     }
     return {"ok": path}
 }
@@ -485,11 +494,14 @@ export func inspect_records_window(ledger_dir, offset, limit) {
     mut names := []
     try {
         if offset >= 0 && limit > 0 && offset + limit <= 10000 {
-            names = list_dir_page(rd, "", offset + limit, ".json")["entries"]
+            names = early_receipt_names(rd, offset + limit)
         } else {
             names = all_receipt_names(rd)
         }
     } except list_error {
+        return {"records": out, "errors": [{"file": rd, "error": "cannot list runs directory: " + rd}]}
+    }
+    if type(names) != "array" {
         return {"records": out, "errors": [{"file": rd, "error": "cannot list runs directory: " + rd}]}
     }
     mut begin := max(offset, 0)
@@ -520,6 +532,13 @@ export func inspect_records_window(ledger_dir, offset, limit) {
         k = k + 1
     }
     return {"records": slice(out, 0, valid_count), "errors": slice(errors, 0, error_count)}
+}
+
+func early_receipt_names(rd, count) {
+    try { return list_dir_page(rd, "", count, ".json")["entries"] } except err {
+        if contains(to_string(err), "requires UTF-8 directory names") { return all_receipt_names(rd) }
+        return null
+    }
 }
 
 func all_receipt_names(rd) {
