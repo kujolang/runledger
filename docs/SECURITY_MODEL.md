@@ -15,7 +15,8 @@ usage. Avoid entering secrets in free text or command descriptions; commands
 are recorded verbatim and never executed. `--repo` triggers read-only Git
 subprocesses; only point it at repositories you trust. `--ledger` and
 `RUNLEDGER_DIR` are operator-controlled write paths. Reports written with
-`--output` are separate files and can be shared explicitly by the operator.
+`--output` are separate files outside the receipt and lock directories and
+can be shared explicitly by the operator.
 
 The POSIX `bin/runledger` launcher applies `umask 077`, so newly created
 receipt files are owner-readable/writable and new ledger directories are
@@ -25,6 +26,12 @@ When invoking `kujo run runledger.kujo -- ...` directly, set `umask 077` in
 that shell first. Inspect permissions on existing ledgers before importing
 private receipts. These defaults do not prevent the owner or privileged local
 software from reading or replacing data.
+
+Receipt reads are confined to the selected ledger, decline symlinks and
+non-regular receipt entries, and enforce the 1 MiB JSON limit. Writes use
+atomic publication within the receipt and lock directories. Git inspection
+uses bounded direct commands with optional index writes, external diff,
+text conversion, and filesystem monitors disabled.
 
 ## Operations and recovery
 

@@ -143,6 +143,9 @@ export func render_show(record) {
         "    dirty end:    " + display(record["git_dirty_end"]),
         "    changed files (" + to_string(changed_file_count(record)) + "):"
     ])
+    if has_key(record, "git_changes_complete") && record["git_changes_complete"] == false {
+        lines = push(lines, "      (Git file evidence was unavailable or incomplete)")
+    }
     files := record["changed_files"]
     mut fi := 0
     while fi < len(files) {

@@ -278,6 +278,7 @@ func cmd_finish(tokens) {
         rec["end_commit"] := meta["end_commit"]
         rec["git_dirty_end"] := meta["git_dirty_end"]
         rec["changed_files"] := meta["changed_files"]
+        rec["git_changes_complete"] := meta["git_changes_complete"]
         touch(rec)
         return {"record": rec}
     })

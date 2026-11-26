@@ -161,10 +161,22 @@ grep -q '^error: cannot create ledger runs directory:' "$TMPROOT/last.out" || fa
 expect_exit 1 env KUJO="$KUJO_BIN" "$RUNLEDGER" verify --ledger "$TMPROOT/ledger-as-file"
 grep -q '^error: ledger path is not a directory:' "$TMPROOT/last.out" || fail "verify hid bad ledger root"
 
+mkdir -p "$TMPROOT/ledger-with-link"
+ln -s "$LEDGER/runs" "$TMPROOT/ledger-with-link/runs"
+expect_exit 1 env KUJO="$KUJO_BIN" "$RUNLEDGER" verify --ledger "$TMPROOT/ledger-with-link"
+grep -q 'runs path must be a regular directory' "$TMPROOT/last.out" || fail "verify hid an unsupported runs path"
+
 NESTED_LEDGER="$TMPROOT/nested/ledger/path"
 NESTED_START="$(KUJO="$KUJO_BIN" "$RUNLEDGER" start --provider local --model local-agent --task "Nested Ledger" --repo "$PLAIN" --ledger "$NESTED_LEDGER")"
 NESTED_RID="$(printf '%s\n' "$NESTED_START" | sed -n '1s/^Started run: //p')"
 [[ -s "$NESTED_LEDGER/runs/$NESTED_RID.json" ]] || fail "nested ledger run file missing"
+
+cp "$REPO/.git/index" "$TMPROOT/index.before"
+index_before="$(python3 -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$REPO/.git/index")"
+KUJO="$KUJO_BIN" "$RUNLEDGER" start --provider local --model local-agent --task "Read-only Git" --repo "$REPO" --ledger "$NESTED_LEDGER" >/dev/null
+cmp "$REPO/.git/index" "$TMPROOT/index.before" || fail "Git inspection rewrote the index"
+index_after="$(python3 -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$REPO/.git/index")"
+[[ "$index_after" == "$index_before" ]] || fail "Git inspection changed the index modification time"
 
 PAGE_LEDGER="$TMPROOT/page-ledger"
 PAGE_FIRST="$(KUJO="$KUJO_BIN" "$RUNLEDGER" start --provider local --model a --task "Page" --repo "$PLAIN" --ledger "$PAGE_LEDGER" | sed -n '1s/^Started run: //p')"

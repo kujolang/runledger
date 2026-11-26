@@ -219,7 +219,7 @@ runledger report  --task "$TASK" --output RUNLEDGER_REPORT.md
 - `compare` / `report`: `--task <name>` to filter results
 
 For large ledgers, `runledger report --limit 100 --offset 0` and subsequent
-pages avoid loading the other run files. The report labels its counts as
+pages avoid loading the other run files. Reports written with `--output` use a path outside the ledger’s `runs` and `locks` directories. The report labels its counts as
 page-only. Pagination selects filenames before the optional task filter;
 malformed entries within a page are skipped by default, while `--strict`
 validates the entire ledger before selecting a page. Use `runledger verify`
@@ -275,7 +275,8 @@ interpreter invocation uses the caller's umask. See the
 
 One run = one human-readable, sortable JSON file named by its id
 (`YYYY-MM-DD-<model>-<task>-NNN`). Existing run files are never silently
-overwritten on `start`.
+overwritten on `start`. Each JSON receipt is limited to 1 MiB, including its
+UTF-8 text and formatting. An oversized update leaves the prior receipt intact.
 
 Override the location with `--ledger <dir>` on any command, or set the
 `RUNLEDGER_DIR` environment variable. The ledger directory is independent of the
@@ -398,7 +399,9 @@ the command still succeeds.
 Changes committed after `start` count even when the worktree is clean at
 `finish`. The recorded file set also includes any changes still uncommitted at
 finish. Git pathnames use NUL-delimited output to preserve embedded whitespace,
-quotes, and Unicode. These are repository observations, not proof that a
+quotes, and Unicode. New completed receipts include `git_changes_complete`.
+A false value identifies unavailable or bounded file evidence; retained files
+are complete entries from the observed output. These are repository observations, not proof that a
 particular agent authored every change.
 
 ## Running the tests

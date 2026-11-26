@@ -1,187 +1,135 @@
 # RunLedger :: gitmeta
 #
-# Defensive, read-only git metadata collection. Everything here tolerates the
-# absence of git or of a repository: callers always get a structured answer and
-# the tool never fails just because git is unavailable. Only read-only git
-# commands are ever run (rev-parse / status / diff). Nothing mutates repo state.
+# Collect Git facts without refreshing the index or running shell, pager,
+# external diff, text conversion, or filesystem-monitor commands.
 
-# Quote a path for safe inclusion in a shell command. We escape embedded single
-# quotes the POSIX way and wrap the whole thing in single quotes.
-func shq(path) {
-    escaped := replace_str(path, "'", "'\\''")
-    return "'" + escaped + "'"
+GIT_CAPTURE_BYTES := 262144
+PATH_EVIDENCE_BYTES := 262144
+PATH_EVIDENCE_ENTRIES := 10000
+
+func git(repo_path, args, max_bytes) {
+    argv := ["git", "--no-optional-locks", "--no-pager", "-c", "core.fsmonitor=false", "-C", repo_path]
+    for arg in args { argv = push(argv, arg) }
+    options := {
+        "inherit_env": false,
+        "env": {"PATH": env_or("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"), "LC_ALL": "C"},
+        "timeout_ms": 5000,
+        "max_output_bytes": max_bytes
+    }
+    try { return spawn_process(argv, options) } except err {}
+    return {"exitcode": -1, "stdout": "", "stdout_truncated": false}
 }
 
-# Run a read-only git command against `repo_path` and return the ProcessResult.
-# Using `git -C <path>` keeps us in the target repo without changing cwd.
-func git(repo_path, subcmd) {
-    cmd := "git -C " + shq(repo_path) + " " + subcmd
-    return execute_status(cmd)
-}
-
-# True if git exists and `repo_path` is inside a working tree. This is the gate
-# every other helper checks first.
 export func is_repo(repo_path) {
-    r := git(repo_path, "rev-parse --is-inside-work-tree")
-    if r.exitcode == 0 && trim(r.stdout) == "true" {
-        return true
-    }
-    return false
+    r := git(repo_path, ["rev-parse", "--is-inside-work-tree"], 256)
+    return r.exitcode == 0 && trim(r.stdout) == "true"
 }
 
-# Current commit hash (full SHA), or null when unavailable (no git, no repo, or
-# a repo with no commits yet).
 export func head_commit(repo_path) {
-    if is_repo(repo_path) == false {
-        return null
-    }
+    if is_repo(repo_path) == false { return null }
     return head_commit_in_repo(repo_path)
 }
 
 func head_commit_in_repo(repo_path) {
-    r := git(repo_path, "rev-parse HEAD")
-    if r.exitcode == 0 {
+    r := git(repo_path, ["rev-parse", "--verify", "HEAD^{commit}"], 256)
+    if r.exitcode == 0 && r.stdout_truncated == false && is_commit_id(trim(r.stdout)) {
         return trim(r.stdout)
     }
     return null
 }
 
-# Whether the working tree has uncommitted changes. Returns null when git/repo
-# is unavailable so callers can distinguish "clean" from "unknown".
 export func is_dirty(repo_path) {
-    if is_repo(repo_path) == false {
-        return null
-    }
+    if is_repo(repo_path) == false { return null }
     return is_dirty_in_repo(repo_path)
 }
 
 func is_dirty_in_repo(repo_path) {
-    r := git(repo_path, "status --porcelain")
-    if r.exitcode != 0 {
-        return null
-    }
-    return trim(r.stdout) != ""
+    r := git(repo_path, ["status", "--porcelain"], 256)
+    if r.exitcode != 0 { return null }
+    return r.stdout != ""
 }
 
-# List files changed in the working tree relative to HEAD (tracked changes plus
-# untracked files), de-duplicated. Returns an empty array when clean and an
-# empty array when git/repo is unavailable.
-export func changed_files(repo_path) {
-    mut out := []
-    if is_repo(repo_path) == false {
-        return out
-    }
-    return changed_files_in_repo(repo_path)
+func diff_paths(repo_path, arguments) {
+    argv := ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z"]
+    for arg in arguments { argv = push(argv, arg) }
+    argv = push(argv, "--")
+    return git(repo_path, argv, GIT_CAPTURE_BYTES)
 }
 
-func changed_files_in_repo(repo_path) {
-    mut out := []
-    # Tracked modifications/staged changes against HEAD.
-    tracked := git(repo_path, "diff --name-only -z HEAD --")
-    if tracked.exitcode == 0 {
-        out = collect_paths(out, tracked.stdout)
+func working_tree_observations(repo_path, head) {
+    observations := []
+    if type(head) == "string" {
+        observations = push(observations, diff_paths(repo_path, [head]))
     } else {
-        # Repos with no commits have no HEAD; collect staged + unstaged tracked
-        # paths using index/worktree comparisons.
-        staged := git(repo_path, "diff --name-only -z --cached --")
-        if staged.exitcode == 0 {
-            out = collect_paths(out, staged.stdout)
-        }
-        unstaged := git(repo_path, "diff --name-only -z --")
-        if unstaged.exitcode == 0 {
-            out = collect_paths(out, unstaged.stdout)
-        }
+        # Unborn repositories still have staged, unstaged, and untracked files.
+        observations = push(observations, diff_paths(repo_path, ["--cached"]))
+        observations = push(observations, diff_paths(repo_path, []))
     }
-    # Untracked files not yet known to git.
-    untracked := git(repo_path, "ls-files -z --others --exclude-standard")
-    if untracked.exitcode == 0 {
-        out = collect_paths(out, untracked.stdout)
-    }
-    return out
-}
-
-# Capture work committed during a run as well as any changes still in the
-# working tree. A clean checkout after a commit must not look like a zero-file
-# run. Git receives both revisions as separately quoted arguments, not shell
-# syntax supplied by a caller or by a stored receipt.
-func changed_files_since(repo_path, start_commit, end_commit) {
-    mut out := []
-    if type(start_commit) == "string" && type(end_commit) == "string" &&
-       is_commit_id(start_commit) && is_commit_id(end_commit) && start_commit != end_commit {
-        committed := git(repo_path, "diff --name-only -z " + shq(start_commit) + " " + shq(end_commit) + " --")
-        if committed.exitcode == 0 {
-            out = collect_paths(out, committed.stdout)
-        }
-    }
-    for name in changed_files_in_repo(repo_path) {
-        if includes(out, name) == false { out = push(out, name) }
-    }
-    return out
+    observations = push(observations, git(repo_path, ["ls-files", "-z", "--others", "--exclude-standard"], GIT_CAPTURE_BYTES))
+    return observations
 }
 
 func is_commit_id(value) {
-    if len(value) != 40 && len(value) != 64 { return false }
-    mut i := 0
-    while i < len(value) {
-        if index_of("0123456789abcdefABCDEF", substring(value, i, i + 1)) < 0 { return false }
-        i = i + 1
-    }
-    return true
+    return type(value) == "string" && regex_match(value, "^(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})$")
 }
 
-# Git -z output is NUL-delimited and does not quote or escape pathnames.
-# Decode a NUL via JSON because Kujo string literals only support a small
-# escape set. Never trim: spaces and newlines may be part of a real filename.
-func collect_paths(acc, text) {
-    mut out := acc
-    names := split(text, parse_json("\"\\u0000\""))
-    for name in names {
-        if name != "" {
-            if includes(out, name) == false {
-                out = push(out, name)
+func collected_paths(observations) {
+    # Git -z output preserves literal spaces and newlines in filenames. The
+    # last segment may be incomplete when the process reached its byte limit.
+    nul := parse_json("\"\\u0000\"")
+    seen := {}
+    files := range(0, PATH_EVIDENCE_ENTRIES)
+    mut count := 0
+    mut stored_bytes := 0
+    mut complete := true
+    for observation in observations {
+        if observation.exitcode != 0 { complete = false; continue }
+        if observation.stdout_truncated { complete = false }
+        names := split(observation.stdout, nul)
+        for index in range(0, len(names) - 1) {
+            name := names[index]
+            if name == "" || has_key(seen, name) { continue }
+            # Four UTF-8 bytes per scalar plus JSON indentation and separator.
+            entry_bytes := len(to_json(name)) * 4 + 8
+            if count == PATH_EVIDENCE_ENTRIES || stored_bytes + entry_bytes > PATH_EVIDENCE_BYTES {
+                return {"files": slice(files, 0, count), "complete": false}
             }
+            files[count] := name
+            count = count + 1
+            stored_bytes = stored_bytes + entry_bytes
+            seen[name] := true
         }
     }
-    return out
+    return {"files": slice(files, 0, count), "complete": complete}
 }
 
-# Small membership helper (avoids depending on predicate return-type quirks).
-func includes(arr, value) {
-    for item in arr {
-        if item == value {
-            return true
-        }
-    }
-    return false
+export func changed_files(repo_path) {
+    if is_repo(repo_path) == false { return [] }
+    return collected_paths(working_tree_observations(repo_path, head_commit_in_repo(repo_path)))["files"]
 }
 
-# Bundle the git facts captured at the start of a run.
 export func start_metadata(repo_path) {
-    if is_repo(repo_path) == false {
-        return {
-            "start_commit": null,
-            "git_dirty_start": null
-        }
-    }
-    return {
-        "start_commit": head_commit_in_repo(repo_path),
-        "git_dirty_start": is_dirty_in_repo(repo_path)
-    }
+    if is_repo(repo_path) == false { return {"start_commit": null, "git_dirty_start": null} }
+    return {"start_commit": head_commit_in_repo(repo_path), "git_dirty_start": is_dirty_in_repo(repo_path)}
 }
 
-# Bundle the git facts captured when a run is finished.
 export func end_metadata(repo_path, start_commit) {
     if is_repo(repo_path) == false {
-        return {
-            "end_commit": null,
-            "git_dirty_end": null,
-            "changed_files": []
-        }
+        return {"end_commit": null, "git_dirty_end": null, "changed_files": [], "git_changes_complete": false}
     }
     end_commit := head_commit_in_repo(repo_path)
+    observations := []
+    if is_commit_id(start_commit) && is_commit_id(end_commit) && start_commit != end_commit {
+        observations = push(observations, diff_paths(repo_path, [start_commit, end_commit]))
+    }
+    for worktree in working_tree_observations(repo_path, end_commit) {
+        observations = push(observations, worktree)
+    }
+    changed := collected_paths(observations)
     return {
         "end_commit": end_commit,
         "git_dirty_end": is_dirty_in_repo(repo_path),
-        "changed_files": changed_files_since(repo_path, start_commit, end_commit)
+        "changed_files": changed["files"],
+        "git_changes_complete": changed["complete"]
     }
 }
