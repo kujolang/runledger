@@ -157,7 +157,7 @@ func report_parent_protected(root, parent) {
 # Keep report destinations separate from live receipts and locks.
 export func write_report(ledger_dir, path, content) {
     if is_link(path) || (path_exists(path) && path_is_file(path) == false) {
-        return {"error": "report output must be a regular file: " + path}
+        return {"error": "cannot write file: " + path + ": report output must be a regular file"}
     }
     try {
         parent := parent_dir(path)
