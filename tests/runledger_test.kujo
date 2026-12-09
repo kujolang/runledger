@@ -249,6 +249,13 @@ func test_report() {
     ct := cost_total(recs)
     check(ct["total"] >= 1.25, "cost total aggregates")
 
+    first := new_record("first", "p", "m", "Zeta", null, ".")
+    middle := new_record("middle", "p", "m", "Alpha", null, ".")
+    last := new_record("last", "p", "m", "Zeta", null, ".")
+    grouped := render_report([first, middle, last])
+    expected := "### Zeta\n\n- first — in\\_progress (m)\n- last — in\\_progress (m)\n\n### Alpha\n\n- middle — in\\_progress (m)\n"
+    check(contains(grouped, expected) == 1, "report groups tasks in first-seen order and preserves run order")
+
     weird := new_record("weird", "p|x", "m", "Task | Pipe", null, ".")
     weird["status"] := "pass"
     weird["verdict"] := "line\npipe|ok"

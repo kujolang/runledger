@@ -467,26 +467,29 @@ func append_run_rows(out, records) {
 
 # Append a "### task" section listing the runs under each distinct task.
 func append_runs_by_task(out, records) {
-    tasks := unique_tasks(records)
+    mut tasks := []
+    mut runs_by_task := {}
+    mut ri := 0
+    while ri < len(records) {
+        r := records[ri]
+        task := "${r["task_name"]}"
+        if has_key(runs_by_task, task) == 0 {
+            tasks = push(tasks, task)
+            runs_by_task[task] := []
+        }
+        line := "- " + md_escape(display(r["id"])) + " — " + md_escape(display(r["status"])) + " (" + md_escape(display(r["model"])) + ")"
+        runs_by_task[task] := push(runs_by_task[task], line)
+        ri = ri + 1
+    }
+
+    if len(tasks) == 0 { return out }
     mut sections := range(0, len(tasks))
     mut ti := 0
     while ti < len(tasks) {
         task := tasks[ti]
-        mut matches := range(0, len(records))
-        mut count := 0
-        mut ri := 0
-        while ri < len(records) {
-            r := records[ri]
-            if "${r["task_name"]}" == task {
-                matches[count] := "- " + md_escape(display(r["id"])) + " — " + md_escape(display(r["status"])) + " (" + md_escape(display(r["model"])) + ")"
-                count = count + 1
-            }
-            ri = ri + 1
-        }
-        sections[ti] := "### " + md_escape(task) + "\n\n" + join(slice(matches, 0, count), "\n") + "\n"
+        sections[ti] := "### " + md_escape(task) + "\n\n" + join(runs_by_task[task], "\n") + "\n"
         ti = ti + 1
     }
-    if len(sections) == 0 { return out }
     return push(out, join(sections, "\n"))
 }
 
@@ -544,29 +547,4 @@ func append_tests(out, records) {
     }
     if count == 0 { return push_lines(out, ["None.", ""]) }
     return push(out, join(slice(sections, 0, count), "\n"))
-}
-
-# Distinct task names in first-seen order.
-func unique_tasks(records) {
-    mut out := []
-    mut i := 0
-    while i < len(records) {
-        name := "${records[i]["task_name"]}"
-        if includes(out, name) == false {
-            out = push(out, name)
-        }
-        i = i + 1
-    }
-    return out
-}
-
-func includes(arr, value) {
-    mut i := 0
-    while i < len(arr) {
-        if arr[i] == value {
-            return true
-        }
-        i = i + 1
-    }
-    return false
 }
