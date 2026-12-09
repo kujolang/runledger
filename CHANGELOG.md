@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Retry ordinary record-lock contention when another writer releases the lock during acquisition.
+- Count untracked files in Git dirty-state receipts even when local Git configuration hides them.
+
 ## 1.2.1 — 2026-10-21
 
 - Require patched Node.js versions for measurement-reference tests and release tooling.

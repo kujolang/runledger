@@ -396,6 +396,9 @@ stages, commits, resets, checks out, or otherwise mutates git state. If git is
 absent or the path isn't a repo, those fields are recorded as `null`/empty and
 the command still succeeds.
 
+Untracked files count toward the dirty state even when Git's status display
+is configured to hide them. Git's ignore rules still apply.
+
 Changes committed after `start` count even when the worktree is clean at
 `finish`. The recorded file set also includes any changes still uncommitted at
 finish. Git pathnames use NUL-delimited output to preserve embedded whitespace,

@@ -226,7 +226,9 @@ export func acquire_record_lock(ledger_dir, id) {
     started_at := current_timestamp()
     timeout_ms := record_lock_timeout_ms()
     while current_timestamp() - started_at <= timeout_ms {
-        if is_link(path) || (path_exists(path) && path_is_file(path) == false) {
+        # A regular lock can disappear between separate existence and type
+        # checks. Let atomic publication decide ownership of that name.
+        if is_link(path) || path_is_dir(path) {
             return {"error": "record lock path is not a regular file: " + path}
         }
         try {

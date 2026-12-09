@@ -199,10 +199,17 @@ KUJO="$KUJO_BIN" "$RUNLEDGER" note "$RID" '![remote](https://example.invalid/tra
 KUJO="$KUJO_BIN" "$RUNLEDGER" note "$RID" --ledger "$LEDGER" -- "--dash-prefixed note"
 
 # Concurrent read-modify-write commands must serialize without losing entries.
+note_pids=()
 for i in $(seq 1 12); do
   KUJO="$KUJO_BIN" "$RUNLEDGER" note "$RID" "parallel-note-$i" --ledger "$LEDGER" >"$TMPROOT/parallel-note-$i.out" 2>&1 &
+  note_pids+=("$!")
 done
-wait
+for i in "${!note_pids[@]}"; do
+  if ! wait "${note_pids[$i]}"; then
+    cat "$TMPROOT/parallel-note-$((i + 1)).out" >&2
+    fail "concurrent note command failed"
+  fi
+done
 PARALLEL_SHOW="$(KUJO="$KUJO_BIN" "$RUNLEDGER" show "$RID" --json --ledger "$LEDGER")"
 PARALLEL_COUNT="$(printf '%s\n' "$PARALLEL_SHOW" | grep -c '"text": "parallel-note-')"
 [[ "$PARALLEL_COUNT" -eq 12 ]] || fail "concurrent notes were lost (expected 12, got $PARALLEL_COUNT)"
@@ -306,6 +313,19 @@ KUJO="$KUJO_BIN" "$RUNLEDGER" finish "$COMMIT_RID" --status pass --verdict "clea
 COMMIT_JSON="$(KUJO="$KUJO_BIN" "$RUNLEDGER" show "$COMMIT_RID" --json --ledger "$LEDGER")"
 [[ "$COMMIT_JSON" == *'"git_dirty_end": false'* ]] || fail "committed run should finish clean"
 [[ "$COMMIT_JSON" == *'"committed.txt"'* ]] || fail "committed change missing from run receipt"
+
+# Receipt metadata must still count untracked files if Git hides them by default.
+git -C "$REPO" config status.showUntrackedFiles no
+printf 'untracked\n' > "$REPO/hidden-by-status.txt"
+UNTRACKED_START="$(KUJO="$KUJO_BIN" "$RUNLEDGER" start --provider local --model local-agent --task "Untracked Work" --repo "$REPO" --ledger "$LEDGER")"
+UNTRACKED_RID="$(printf '%s\n' "$UNTRACKED_START" | sed -n '1s/^Started run: //p')"
+KUJO="$KUJO_BIN" "$RUNLEDGER" finish "$UNTRACKED_RID" --status pass --verdict "untracked work" --ledger "$LEDGER"
+UNTRACKED_JSON="$(KUJO="$KUJO_BIN" "$RUNLEDGER" show "$UNTRACKED_RID" --json --ledger "$LEDGER")"
+[[ "$UNTRACKED_JSON" == *'"git_dirty_start": true'* ]] || fail "Git configuration hid the dirty start state"
+[[ "$UNTRACKED_JSON" == *'"git_dirty_end": true'* ]] || fail "Git configuration hid the dirty end state"
+[[ "$UNTRACKED_JSON" == *'"hidden-by-status.txt"'* ]] || fail "untracked file missing from the receipt"
+git -C "$REPO" config --unset status.showUntrackedFiles
+rm "$REPO/hidden-by-status.txt"
 
 START2="$(KUJO="$KUJO_BIN" "$RUNLEDGER" start --provider local --model local-agent --task "No Git" --repo "$PLAIN" --ledger "$LEDGER")"
 RID2="$(printf '%s\n' "$START2" | sed -n '1s/^Started run: //p')"

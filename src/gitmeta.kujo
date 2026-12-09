@@ -44,7 +44,7 @@ export func is_dirty(repo_path) {
 }
 
 func is_dirty_in_repo(repo_path) {
-    r := git(repo_path, ["status", "--porcelain"], 256)
+    r := git(repo_path, ["status", "--porcelain", "--untracked-files=normal"], 256)
     if r.exitcode != 0 { return null }
     return r.stdout != ""
 }
