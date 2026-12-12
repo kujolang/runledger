@@ -12,7 +12,10 @@ func git(repo_path, args, max_bytes) {
     for arg in args { argv = push(argv, arg) }
     options := {
         "inherit_env": false,
-        "env": {"PATH": env_or("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"), "LC_ALL": "C"},
+        "env": {
+            "PATH": env_or("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"),
+            "LC_ALL": "C", "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""
+        },
         "timeout_ms": 5000,
         "max_output_bytes": max_bytes
     }

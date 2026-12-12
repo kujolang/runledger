@@ -392,7 +392,8 @@ combined into a dimensionally invalid grand total.
 When `--repo` points inside a git repository, RunLedger records the start/end
 commit, dirty state, and changed files using **read-only** git commands only
 (`rev-parse`, `status --porcelain`, `diff --name-only`, `ls-files`). It never
-stages, commits, resets, checks out, or otherwise mutates git state. If git is
+stages, commits, resets, checks out, or otherwise mutates git state. It disables
+lazy object fetching and remote transports during Git inspection. If git is
 absent or the path isn't a repo, those fields are recorded as `null`/empty and
 the command still succeeds.
 

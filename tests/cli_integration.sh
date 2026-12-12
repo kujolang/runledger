@@ -103,6 +103,20 @@ printf "base\n" > "$REPO/base.txt"
 git -C "$REPO" add base.txt
 git -C "$REPO" commit -qm "init"
 
+# Only the wrapper is synthetic. Delegate the actual repository inspection to Git.
+mkdir "$TMPROOT/offline-git"
+cat >"$TMPROOT/offline-git/git" <<'SH'
+#!/bin/sh
+[ "${GIT_NO_LAZY_FETCH:-}" = 1 ] || exit 91
+[ "${GIT_ALLOW_PROTOCOL+x}:${GIT_ALLOW_PROTOCOL:-}" = x: ] || exit 92
+PATH="${PATH#*:}" exec git "$@"
+SH
+chmod +x "$TMPROOT/offline-git/git"
+OFFLINE_OUT="$(PATH="$TMPROOT/offline-git:$PATH" GIT_ALLOW_PROTOCOL=https KUJO="$KUJO_BIN" "$RUNLEDGER" start --provider local --model fixture --task offline --repo "$REPO" --ledger "$TMPROOT/offline-ledger")"
+OFFLINE_RID="$(printf '%s\n' "$OFFLINE_OUT" | sed -n '1s/^Started run: //p')"
+OFFLINE_SHA="$(git -C "$REPO" rev-parse HEAD)"
+grep -Fq "$OFFLINE_SHA" "$TMPROOT/offline-ledger/runs/$OFFLINE_RID.json" || fail "offline Git wrapper did not capture the commit"
+
 START_OUT="$(umask 000; KUJO="$KUJO_BIN" "$RUNLEDGER" start --provider openai --model codex --task "CLI Test" --repo "$REPO" --ledger "$LEDGER")"
 RID="$(printf '%s\n' "$START_OUT" | sed -n '1s/^Started run: //p')"
 [[ -n "$RID" ]] || fail "did not parse run id from start output"
