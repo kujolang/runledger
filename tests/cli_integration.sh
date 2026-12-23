@@ -14,6 +14,13 @@ fail() {
   exit 1
 }
 
+# Keep the packaged release marker, manifests and CLI in sync.
+release_version="$(cat "$PROJECT_DIR/VERSION")"
+[[ "$(KUJO="$KUJO_BIN" "$RUNLEDGER" version)" == "runledger $release_version" ]] || fail "VERSION disagrees with CLI"
+for manifest in kennel.toml kujo.toml; do
+  grep -Fxq "version = \"$release_version\"" "$PROJECT_DIR/$manifest" || fail "VERSION disagrees with $manifest"
+done
+
 expect_exit() {
   local expected="$1"
   shift
