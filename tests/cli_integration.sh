@@ -289,10 +289,14 @@ grep -q '^error: cannot write file:' "$TMPROOT/last.out" || fail "report write f
 # error that the CLI must turn into exit 1; atomic output must not be published.
 KUJO="$KUJO_BIN" "$RUNLEDGER" note "$RID" "$(printf '%04000d' 0)" --ledger "$LEDGER" >/dev/null
 set +e
-bash -c 'trap "" XFSZ; ulimit -f 1; KUJO="$1" "$2" report --output "$3/quota-report.md" --ledger "$4"' _ "$KUJO_BIN" "$RUNLEDGER" "$TMPROOT" "$LEDGER" >"$TMPROOT/last.out" 2>&1
+if [[ "$(uname -s)" == Linux ]]; then
+  bash -c 'trap "" XFSZ; exec "$@"' _ "$KUJO_BIN" run "$PROJECT_DIR/tests/linux_report_quota.kujo" -- report --output "$TMPROOT/quota-report.md" --ledger "$LEDGER" >"$TMPROOT/last.out" 2>&1
+else
+  bash -c 'trap "" XFSZ; ulimit -f 1; KUJO="$1" "$2" report --output "$3/quota-report.md" --ledger "$4"' _ "$KUJO_BIN" "$RUNLEDGER" "$TMPROOT" "$LEDGER" >"$TMPROOT/last.out" 2>&1
+fi
 quota_exit=$?
 set -e
-[[ "$quota_exit" -eq 1 ]] || fail "file-size quota did not return operational exit 1 (got $quota_exit)"
+[[ "$quota_exit" -eq 1 ]] || { cat "$TMPROOT/last.out" >&2; fail "file-size quota did not return operational exit 1 (got $quota_exit)"; }
 grep -q '^error: cannot write file:' "$TMPROOT/last.out" || fail "file-size quota error was not actionable"
 [[ ! -e "$TMPROOT/quota-report.md" ]] || fail "partial quota-constrained report was published"
 

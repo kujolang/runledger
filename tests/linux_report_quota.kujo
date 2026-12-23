@@ -1,0 +1,10 @@
+# Linux Kujo 1.11 materializes its runtime image before entering the CLI.
+# Limit this test process only after startup, before calling the real CLI.
+from src.cli import main
+
+limit := spawn_process(["bash", "-c", "exec prlimit --pid $PPID --fsize=1024:1024"], {"inherit_env": true, "timeout_ms": 5000, "max_output_bytes": 4096})
+if limit.success != true {
+    print("could not apply Linux report quota: " + limit.stderr)
+    exit(2)
+}
+exit(main(args()))
