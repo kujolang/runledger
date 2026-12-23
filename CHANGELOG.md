@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.2.2 — 2026-12-22
+
+- Verify RunLedger on Kujo 1.11.0.
+- Confine record and report writes, preserve receipt identity, and check lock ownership.
+- Keep Git inspection offline and group report rows by task in one pass.
 
 - Retry ordinary record-lock contention when another writer releases the lock during acquisition.
 - Count untracked files in Git dirty-state receipts even when local Git configuration hides them.
